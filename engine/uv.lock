@@ -109,7 +109,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'" },
     { name = "sentence-transformers", marker = "extra == 'local'" },
     { name = "tree-sitter", marker = "extra == 'treesitter'", specifier = ">=0.24,<0.26" },
-    { name = "tree-sitter-language-pack", marker = "extra == 'treesitter'" },
+    { name = "tree-sitter-language-pack", marker = "extra == 'treesitter'", specifier = ">=1,<2" },
     { name = "turbovec", marker = "extra == 'turbovec'" },
     { name = "voyageai", marker = "extra == 'remote'" },
 ]

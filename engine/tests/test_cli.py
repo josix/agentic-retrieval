@@ -1527,7 +1527,9 @@ class TestIndexPerf(unittest.TestCase):
         return sum(d.index_calls for d in self.dense_arms)
 
     def _read(self, name: str):
-        return json.loads((index_dir(self.root) / name).read_text(encoding="utf-8"))
+        data = json.loads((index_dir(self.root) / name).read_text(encoding="utf-8"))
+        data.pop("build_id")  # random per save
+        return data
 
     def _index(self, *extra: str):
         return _run(["index", "--root", str(self.root), *extra])
@@ -1723,6 +1725,10 @@ class TestIncrementalTurbovecCli(unittest.TestCase):
         v2 = {"schema": 2, "model_name": data["model_name"], "bit_width": data["bit_width"],
               "docids": data["docids"], "units": data["units"], "vectors": vecs}
         path.write_text(json.dumps(v2), encoding="utf-8")
+        meta_path = index_dir(self.root) / "turbovec.meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        del meta["build_id"]  # a real v2 cache has it in neither file
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
         _FakeST.encode_calls = []
         _code, out = self._index()
         self.assertIn("up to date", out)
@@ -1743,6 +1749,32 @@ class TestIncrementalTurbovecCli(unittest.TestCase):
         vecs[0, 0] = value
         node["vectors"] = TurbovecRetriever._encode_vectors(vecs)
         path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_output_reports_reuse(self) -> None:
+        _code, out = self._index("--force")
+        self.assertIn("embeddings: 0 reused, 2 encoded", out)
+        _write(self.root / "c.txt", "gamma entirely new text")
+        _code, out = self._index()
+        self.assertIn("embeddings: 2 reused, 1 encoded", out)
+
+    def test_output_says_when_hybrid_shares_turbovec_arm(self) -> None:
+        _code, out = _run(["index", "--root", str(self.root), "--force"])
+        self.assertIn("turbovec: indexed 2 chunks  embeddings: 0 reused, 2 encoded", out)
+        self.assertIn("hybrid: indexed 2 chunks  embeddings: shared with turbovec", out)
+        lexical = next(x for x in out.splitlines() if x.startswith("lexical:"))
+        self.assertNotIn("embeddings", lexical)
+
+    def test_stale_hybrid_does_not_shadow_newer_turbovec(self) -> None:
+        def index(name: str) -> None:
+            _run(["index", "--root", str(self.root), "--retriever", name])
+
+        index("hybrid")
+        _write(self.root / "c.txt", "gamma entirely new text")
+        os.utime(index_dir(self.root) / "hybrid.json", ns=(1, 1))
+        index("turbovec")
+        _FakeST.encode_calls = []
+        index("hybrid")
+        self.assertEqual(self._encoded(), 0)
 
     def test_force_reencodes_everything_despite_valid_cache(self) -> None:
         for retriever in ("turbovec", "hybrid"):

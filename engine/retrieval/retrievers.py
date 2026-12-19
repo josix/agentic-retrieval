@@ -344,6 +344,12 @@ class TurbovecRetriever:
         """Number of indexed chunks (== ``len(to_dict()["docids"])``)."""
         return len(self._docids)
 
+    @property
+    def embedding_stats(self) -> Dict[str, int]:
+        """``{"reused": chunks, "encoded": unique texts}`` of the last
+        ``index()``; empty if this instance was loaded, not built."""
+        return dict(self._reuse_stats)
+
     def _require_backends(self):
         try:
             from sentence_transformers import SentenceTransformer  # type: ignore
@@ -513,6 +519,10 @@ class TurbovecRetriever:
     def _index_empty(self, SentenceTransformer: Any, TurboQuantIndex: Any) -> None:
         self._embedder = SentenceTransformer(self._model_name)
         vectors = self._encode([])
+        if vectors.ndim != 2:
+            # sentence-transformers returns shape (0,) for no input, which
+            # loses the dimension; encode a throwaway text to learn it.
+            vectors = self._encode([" "])[:0]
         self._vectors = vectors
         self._text_hashes = []
         self._reuse_stats = {"reused": 0, "encoded": 0}
@@ -838,6 +848,11 @@ class HybridRetriever:
     def doc_count(self) -> int:
         """Number of indexed chunks (== ``len(to_dict()["docids"])``)."""
         return len(self._lexical._docids)
+
+    @property
+    def embedding_stats(self) -> Dict[str, int]:
+        """The dense arm's ``embedding_stats``."""
+        return dict(getattr(self._dense, "embedding_stats", {}))
 
     def set_embedding_seed(
         self, provider: Optional[Callable[[], _SeedResult]]

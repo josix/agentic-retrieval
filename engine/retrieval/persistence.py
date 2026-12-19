@@ -1,7 +1,7 @@
 """On-disk persistence for fitted retrievers, keyed by project path.
 
 Stdlib-only (``json``, ``hashlib``, ``importlib.util``, ``os``, ``pathlib``,
-``re``, ``time``) — each
+``re``, ``time``, ``uuid``) — each
 retriever's cache is a pair of JSON files (data + meta, e.g. ``lexical.json``
 + ``meta.json`` for the lexical family, ``hybrid.json`` + ``hybrid.meta.json``
 for hybrid) under a per-project directory. By default that directory is
@@ -20,9 +20,12 @@ discovered file's relative path, size, and mtime (nanoseconds). Any file
 added, removed, resized, or touched changes the fingerprint, so
 ``is_stale`` catches content drift without re-reading file contents.
 
-Writes are atomic (write to a ``.tmp`` sibling, then ``os.replace``) so a
-crash mid-write never leaves a half-written cache file for a future
-``load_index`` to trip over.
+Writes are atomic (write to a uniquely named ``.tmp`` sibling, then
+``os.replace``) so neither a crash mid-write nor a concurrent builder leaves
+a half-written cache file for a future ``load_index`` to trip over. Data and
+meta are still two separate files, so ``save_index`` stamps both with one
+random ``build_id``; a pair whose ids differ (crash between the two writes,
+or two builders interleaving) is unusable and gets rebuilt.
 
 Warning: if ``RETRIEVAL_INDEX_DIR`` is pointed *inside* the indexed project
 root using a directory name other than ``.agentic-retrieval``, the cache's
@@ -40,6 +43,7 @@ each unit))``) — the two will usually differ once a file yields more than
 one chunk.
 """
 
+import contextlib
 import dataclasses
 import hashlib
 import importlib.util
@@ -47,6 +51,7 @@ import json
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple
 
@@ -78,6 +83,14 @@ _FROZENSET_LOADER_KEYS = frozenset({"extensions", "exclude_dirs", "include_basen
 #: ``retrieval.chunker.ChunkingPolicy``'s own field names, so the two never
 #: drift apart.
 _CHUNKING_PARAM_KEYS = frozenset(f.name for f in dataclasses.fields(ChunkingPolicy))
+
+#: Age after which a leftover ``.tmp`` file is considered abandoned.
+_ORPHAN_TMP_SECONDS = 24 * 3600
+
+#: ``load_index`` re-reads a mismatched data/meta pair this many times: the
+#: usual cause is a builder that is between its two writes right now.
+_PAIR_READ_ATTEMPTS = 3
+_PAIR_RETRY_SECONDS = 0.05
 
 _LEXICAL_FILENAME = "lexical.json"
 _META_FILENAME = "meta.json"
@@ -182,10 +195,29 @@ def compute_fingerprint(root: "os.PathLike[str] | str", **loader_kw: Any) -> str
 
 
 def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    """Write *data* as JSON to *path* atomically (tmp file + ``os.replace``)."""
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(tmp_path, path)
+    """Write *data* as JSON to *path* atomically (tmp file + ``os.replace``).
+
+    The tmp name is unique per call: with a shared one, a second builder
+    could truncate the file the first is about to move into place.
+    """
+    tmp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _sweep_orphan_tmp(directory: Path) -> None:
+    """Delete ``.tmp`` files a killed builder left behind (best effort). Only
+    ones older than a day, so a running builder's file is never touched."""
+    cutoff = time.time() - _ORPHAN_TMP_SECONDS
+    for tmp_path in directory.glob("*.json*.tmp"):
+        with contextlib.suppress(OSError):
+            if tmp_path.stat().st_mtime < cutoff:
+                tmp_path.unlink()
 
 
 def relevant_params(retriever_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -259,7 +291,13 @@ def save_index(
     directory = index_dir(root)
     directory.mkdir(parents=True, exist_ok=True)
 
-    data = retriever.to_dict()
+    _sweep_orphan_tmp(directory)
+
+    build_id = uuid.uuid4().hex
+    payload = retriever.to_dict()
+    # ``schema`` then ``build_id`` lead the file: ``cache_is_loadable`` reads
+    # both from its first bytes.
+    data = {"schema": payload["schema"], "build_id": build_id, **payload}
     _atomic_write_json(directory / data_filename, data)
 
     units = data.get("units", [])
@@ -272,6 +310,7 @@ def save_index(
         "doc_count": len(data.get("docids", [])),
         "file_count": file_count,
         "retriever_name": retriever_name,
+        "build_id": build_id,
     }
     if params is not None:
         meta["hyperparams"] = relevant_params(retriever_name, params)
@@ -292,17 +331,29 @@ def load_index(
 
     Returns ``None`` if no cache exists for *retriever_name*, or if it
     exists but cannot be parsed/validated (missing files, corrupt JSON,
-    missing keys, an unsupported schema version, or a missing optional
-    backend needed to deserialize it) — callers should treat ``None`` as
-    "no usable cache" and reindex.
+    missing keys, an unsupported schema version, data and meta from different
+    builds, or a missing optional backend needed to deserialize it) —
+    callers should treat ``None`` as "no usable cache" and reindex.
     """
     data_filename, meta_filename, retriever_cls = _layout(retriever_name)
     directory = index_dir(root)
     try:
-        data = json.loads((directory / data_filename).read_text(encoding="utf-8"))
-        meta = json.loads((directory / meta_filename).read_text(encoding="utf-8"))
+        for attempt in range(_PAIR_READ_ATTEMPTS):
+            if attempt:
+                time.sleep(_PAIR_RETRY_SECONDS)
+            data = json.loads((directory / data_filename).read_text(encoding="utf-8"))
+            meta = json.loads((directory / meta_filename).read_text(encoding="utf-8"))
+            # Caches from before ``build_id`` existed have it in neither file.
+            if data.get("build_id") == meta.get("build_id"):
+                break
+        else:
+            return None
         retriever = retriever_cls.from_dict(data)
-    except (OSError, json.JSONDecodeError, KeyError, ValueError, RuntimeError):
+    except (
+        OSError, KeyError, ValueError, RuntimeError,
+        # A well-formed JSON file can still hold values of the wrong type.
+        TypeError, AttributeError, IndexError, OverflowError,
+    ):
         return None
     return retriever, meta
 
@@ -324,6 +375,7 @@ def read_meta(
 
 _HEAD_BYTES = 4096
 _SCHEMA_HEAD_RE = re.compile(rb'\{"schema": (\d+)[,}]')
+_BUILD_ID_HEAD_RE = re.compile(rb'\{"schema": \d+, "build_id": "([0-9a-f]+)"')
 _INDEX_DIR_HEAD_RE = re.compile(rb'"index_dir": (null|"(?:[^"\\]|\\.)*")')
 
 
@@ -355,10 +407,11 @@ def cache_is_loadable(root: "os.PathLike[str] | str", retriever_name: str = "lex
     Probes only the first few KB of the data file: it must exist and begin
     with ``{"schema": <a loadable schema version>`` (every ``to_dict`` emits
     ``schema`` first; writes are atomic so a valid head implies a complete
-    file), the retriever's optional modules must be importable, and for
-    ``pi-serini`` the referenced Lucene directory must exist. A corrupt body
-    after a valid head is not detected here; the query path still performs a
-    full ``load_index`` and rebuilds on failure.
+    file), its ``build_id`` must match the meta file's, the
+    retriever's optional modules must be importable, and for ``pi-serini``
+    the referenced Lucene directory must exist. A corrupt body after a valid
+    head is not detected here; the query path still performs a full
+    ``load_index`` and rebuilds on failure.
     """
     data_filename, _meta_filename, retriever_cls = _layout(retriever_name)
     try:
@@ -370,6 +423,11 @@ def cache_is_loadable(root: "os.PathLike[str] | str", retriever_name: str = "lex
     loadable = getattr(retriever_cls, "LOADABLE_SCHEMAS", frozenset({retriever_cls.SCHEMA_VERSION}))
     if match is None or int(match.group(1)) not in loadable:
         return False
+    meta = read_meta(root, retriever_name)
+    if meta is not None:
+        build_id = _BUILD_ID_HEAD_RE.match(head)
+        if (build_id.group(1).decode("ascii") if build_id else None) != meta.get("build_id"):
+            return False
     if not _modules_available(tuple(getattr(retriever_cls, "REQUIRED_MODULES", ()))):
         return False
     if retriever_name == "pi-serini":
@@ -404,10 +462,10 @@ def iter_embedding_seeds(
 ) -> Iterator[Dict[str, Any]]:
     """Lazily yield prior dense-arm payloads usable to reuse embeddings.
 
-    The *prefer*red retriever's cache (``"turbovec"`` or ``"hybrid"``) comes
-    first, the other follows, so a consumer can fall back when the first is
-    incompatible (e.g. another model) and a stale cache of one kind never
-    shadows a newer one of the other. Files not at the current schema (no
+    The most recently written cache comes first (*prefer*, ``"turbovec"`` or
+    ``"hybrid"``, breaks a tie), so a stale cache of one kind never shadows a
+    newer one of the other; the older follows, so a consumer can fall back
+    when the first is incompatible (e.g. another model). Files not at the current schema (no
     ``text_sha256``, e.g. v2) are skipped after a head probe so a huge legacy
     cache is never fully parsed. Never raises.
     """
@@ -418,6 +476,14 @@ def iter_embedding_seeds(
     ]
     if prefer == "hybrid":
         candidates.reverse()
+
+    def written_at(candidate: Tuple[str, int, Optional[str]]) -> int:
+        try:
+            return (directory / candidate[0]).stat().st_mtime_ns
+        except OSError:
+            return -1
+
+    candidates.sort(key=written_at, reverse=True)  # stable: a tie keeps *prefer* first
     for filename, schema, key in candidates:
         try:
             seed = _seed_from_file(directory / filename, schema, key)

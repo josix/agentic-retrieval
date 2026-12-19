@@ -127,6 +127,20 @@ class TestSeedReuseGaps(unittest.TestCase):
         self.assertTrue(seen["normalize_embeddings"])
         index_factory.assert_called_once_with(dim=_DIM, bit_width=3)
 
+    def test_empty_corpus_with_encoder_that_drops_the_dimension(self) -> None:
+        class RealisticST(_FakeST):
+            """sentence-transformers returns shape (0,) for an empty batch."""
+
+            def encode(self, texts, **kw):
+                return super().encode(texts, **kw) if texts else np.zeros((0,), np.float32)
+
+        with mock.patch.object(
+            TurbovecRetriever, "_require_backends", return_value=(RealisticST, _FakeTQI)
+        ):
+            retriever = self._build([])
+        self.assertEqual(retriever._vectors.shape, (0, _DIM))
+        self.assertEqual(retriever.to_dict()["docids"], [])
+
     def test_empty_corpus(self) -> None:
         retriever = self._build([])
         self.assertEqual(retriever._vectors.shape, (0, _DIM))

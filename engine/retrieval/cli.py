@@ -480,6 +480,18 @@ def _doc_count(retriever: Any) -> int:
     return count
 
 
+def _embedding_note(retriever: Any, shared: bool = False) -> str:
+    """Suffix telling how many embeddings a dense build reused (``""`` for
+    retrievers without embeddings). *shared*: the vectors came from the
+    turbovec arm built earlier in the same run."""
+    stats = getattr(retriever, "embedding_stats", None)
+    if not stats:
+        return ""
+    if shared:
+        return "  embeddings: shared with turbovec"
+    return f"  embeddings: {stats['reused']} reused, {stats['encoded']} encoded"
+
+
 def _up_to_date_message(
     root: Path,
     retriever_name: str,
@@ -577,7 +589,12 @@ class _IndexAllContext:
         _save_built(self.root, name, retriever, fingerprint, params, corpus_stats, self.loader_kw)
         if name in ("lexical", "turbovec"):
             self.built[name] = (retriever, docs)
-        print(f"{name}: indexed {_doc_count(retriever)} chunks")
+        dense = self.built.get("turbovec", (None, None))[0]
+        shared = name == "hybrid" and dense is not None and retriever._dense is dense
+        print(
+            f"{name}: indexed {_doc_count(retriever)} chunks"
+            f"{_embedding_note(retriever, shared)}"
+        )
 
 
 def _index_all(
@@ -679,7 +696,10 @@ def _cmd_index(args: argparse.Namespace) -> int:
         params=params, corpus_stats=corpus_stats, loader_kw=loader_kw or None,
     )
     chunk_count = _doc_count(retriever)
-    print(f"indexed {chunk_count} chunks -> {saved_dir}  fingerprint={fingerprint[:12]}")
+    print(
+        f"indexed {chunk_count} chunks -> {saved_dir}  fingerprint={fingerprint[:12]}"
+        f"{_embedding_note(retriever)}"
+    )
     return 0
 
 

@@ -111,7 +111,9 @@ With no `--retriever` (or `--retriever all`), `index` builds each strategy in
 For each strategy, in order: if a fresh cache exists and `--force` wasn't
 passed, prints `<name>: up to date (use --force to rebuild)` and moves on;
 otherwise it builds and persists that strategy, printing
-`<name>: indexed <N> chunks`. If a strategy's optional extras are missing, it
+`<name>: indexed <N> chunks` (`turbovec` and `hybrid` add
+`  embeddings: <R> reused, <E> encoded`, or `shared with turbovec` when `hybrid`
+adopts that arm). If a strategy's optional extras are missing, it
 prints `<name>: skipped (<reason>)` **instead of failing** — this is the
 "graceful degradation" mode: the whole run still exits `0` as long as the
 always-available `lexical` strategy itself built (or was already fresh).
@@ -146,7 +148,9 @@ without `--force`, if a fresh cache already exists for the chosen retriever,
 `index` skips the rebuild and prints `<retriever> index up to date -> <dir>
 (use --force to rebuild)`, returning exit code 0. Otherwise it builds the
 retriever over `load_chunk_documents(root)`, persists it, and prints
-`indexed <N> chunks -> <dir>  fingerprint=<12-char prefix>`.
+`indexed <N> chunks -> <dir>  fingerprint=<12-char prefix>`, followed by the
+same `embeddings:` note for `turbovec` and `hybrid`. Reused counts chunks;
+encoded counts unique texts, so duplicates can make the sum smaller than `<N>`.
 
 Optional extras per retriever: `lexical` needs none; `lexical+ctx` needs the
 contextualizer's own dependencies; `turbovec` and `hybrid` need the
