@@ -5,19 +5,87 @@ on:
   pull_request:
 
 jobs:
+  # Matrix: numpy installed so the embedding-reuse tests run
+  # (they skip without it). One stdlib-only run keeps the zero-dependency promise
+  # and the degradation tests honest.
   test:
+    name: test (py${{ matrix.python }}, ${{ matrix.numpy && 'numpy' || 'stdlib-only' }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.10", numpy: true }
+          - { python: "3.12", numpy: true }
+          - { python: "3.12", numpy: false }
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: engine/uv.lock
 
       - name: Run tests
-        run: uv run --directory engine python -m unittest discover -s tests -v
+        shell: bash  # explicit shell => -eo pipefail, so a failing suite is not hidden by tee
+        env:
+          WITH_NUMPY: ${{ matrix.numpy }}
+        run: |
+          extra=()
+          if [ "$WITH_NUMPY" = "true" ]; then extra=(--with numpy); fi
+          uv run --locked --python "${{ matrix.python }}" --directory engine "${extra[@]}" \
+            python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unittest.log"
+
+      - name: Fail if numpy-gated tests were skipped
+        if: matrix.numpy
+        shell: bash
+        run: |
+          if grep -n "skipped 'numpy not installed'" "$RUNNER_TEMP/unittest.log"; then
+            echo "::error::tests were skipped for lack of numpy; the numpy run must execute them"
+            exit 1
+          fi
 
       - name: Lint
-        run: uv run --directory engine --extra dev ruff check .
+        if: matrix.numpy && matrix.python == '3.12'
+        run: uv run --locked --directory engine --extra dev ruff check .
+
+  # Locked optional extras: real turbovec, tree-sitter, pypdf and mcp.
+  test-extras:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45  # real MiniLM/mpnet tests; first run downloads ~0.5 GB of models
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: engine/uv.lock
+
+      - name: Cache Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ runner.os }}-${{ hashFiles('engine/uv.lock') }}
+          restore-keys: hf-${{ runner.os }}-
+
+      - name: Run tests
+        shell: bash
+        run: |
+          uv run --locked --python 3.12 --directory engine \
+            --extra local --extra turbovec --extra treesitter --extra pdf --extra mcp \
+            python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unittest.log"
+
+      - name: Fail if extra-gated tests were skipped
+        shell: bash
+        run: |
+          # pyserini needs Java 21 and is intentionally not installed here
+          if grep -E "skipped '(.* not installed|turbovec absent.*|requires the .*)'" \
+               "$RUNNER_TEMP/unittest.log" | grep -v pyserini; then
+            echo "::error::extra-gated tests were skipped; the extras run must execute them"
+            exit 1
+          fi
 
   docs:
     runs-on: ubuntu-latest
