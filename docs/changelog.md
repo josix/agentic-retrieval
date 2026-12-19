@@ -17,6 +17,16 @@ both.
   float lists (64k x 384 cache loads in under 1 s in testing). Older caches
   still load and serve queries; the next rebuild re-embeds once and writes
   the new schema.
+- **\[engine\] `index --force` re-embeds everything** -- `--force` no longer
+  seeds from the previous cache (single retriever and `--retriever all`,
+  including MCP `index_project(force=True)`); `hybrid` still adopts the
+  `turbovec` arm built in the same `all` run. Reuse is keyed on `model_name`
+  only, so without `--force` swapped weights under the same name are not
+  detected: use `--force` after replacing a local model.
+- **\[engine\] Unusable seed vectors are rejected** -- a seed containing NaN,
+  inf or values with `|v| >= 1e16` is skipped (next candidate, else full
+  encode) instead of failing the build; `index`, `--force` and `query`
+  recover without deleting the cache.
 - **\[docs\]** Document embedding reuse and the v2 -> v3 cache schema in
   `reference/persistence-and-cache.md`.
 

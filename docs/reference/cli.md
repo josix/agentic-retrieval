@@ -46,7 +46,7 @@ Build and persist an index for a project root.
 | `--root ROOT` | `RETRIEVAL_ROOT` env, then cwd | Project root to index |
 | `--retriever {all,lexical,lexical+ctx,turbovec,pi-serini,hybrid,treesitter}` | **`all`** | Retriever(s) to build |
 | `--tokenizer {plain,code,cjk}` | `plain` (or the `--auto` pick) | Lexical tokenizer. `code` adds identifier subtokens; `cjk` emits character bigrams for Chinese/Japanese/Korean runs (use for PO translation memories). Applies to `lexical`, `treesitter` and the hybrid lexical arm; `pi-serini` ignores it. Persisted and sticky like the other hyperparameters. `--auto` picks `cjk` when CJK characters are at least 10% of word characters |
-| `--force` | off | Rebuild even if a fresh (non-stale) cache already exists |
+| `--force` | off | Rebuild even if a fresh (non-stale) cache already exists, and re-embed every chunk (no vector reuse). Use it after replacing a local embedding model: without it, weights swapped under an unchanged model name are not detected |
 | `--auto` | off | Auto-derive hyperparameters from corpus signals (see [`tune`](#tune)); explicit flags below still override |
 | `--target-chars N` | static default (see below) | Chunk-size bucket (`default_chars`) for files not matched by `--config-chars`/`--code-chars`. Prose files (`.md`, `.markdown`, `.rst`, `.txt`) use the separate `prose_chars` bucket and are not resized by this flag. Applies to every strategy |
 | `--config-chars N` | static default (see below) | Chunk-size bucket for config files (`config_chars`). Applies to every strategy |

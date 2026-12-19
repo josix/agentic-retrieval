@@ -411,6 +411,18 @@ class TurbovecRetriever:
         previous cache is read before it is overwritten."""
         self._seed_provider = provider
 
+    @staticmethod
+    def _vectors_usable(vectors: Any) -> bool:
+        """False if any value is NaN/inf or ``|v| >= 1e16`` (what
+        ``TurboQuantIndex.add`` rejects). Chunked to avoid a full-size copy."""
+        import numpy as np  # provided by the turbovec/local extras
+
+        for start in range(0, vectors.shape[0], 4096):
+            # NaN propagates through max, so ``not (max < limit)`` also catches it
+            if not float(np.abs(vectors[start:start + 4096]).max()) < 1e16:
+                return False
+        return True
+
     def _decode_one_seed(self, data: Any) -> Optional[Dict[str, Any]]:
         """Decode one candidate payload, or ``None`` if unusable here."""
         if not isinstance(data, dict) or data.get("model_name") != self._model_name:
@@ -419,7 +431,7 @@ class TurbovecRetriever:
         if not hashes:
             return None
         vectors = self._decode_vectors(data["vectors"])
-        if vectors.shape[0] != len(hashes):
+        if vectors.shape[0] != len(hashes) or not self._vectors_usable(vectors):
             return None
         rows: Dict[str, int] = {}
         for row, h in enumerate(hashes):

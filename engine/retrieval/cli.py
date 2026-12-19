@@ -112,7 +112,9 @@ def _build_parser() -> argparse.ArgumentParser:
     index_parser.add_argument(
         "--force", action="store_true",
         help="rebuild even if a fresh (non-stale) cache already exists "
-        "(default: skip the rebuild and report up-to-date)",
+        "(default: skip the rebuild and report up-to-date); also re-embeds "
+        "every chunk instead of reusing cached vectors, so use it after "
+        "replacing a local embedding model",
     )
     index_parser.add_argument(
         "--auto", action="store_true",
@@ -314,10 +316,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _make_retriever(
-    root: Path, retriever_name: str, params: Optional[Dict[str, Any]] = None
+    root: Path,
+    retriever_name: str,
+    params: Optional[Dict[str, Any]] = None,
+    *,
+    reuse_embeddings: bool = True,
 ) -> Retriever:
     """Instantiate *retriever_name*; pi-serini gets a durable Lucene dir
-    inside the per-project cache so its index survives for ``query``."""
+    inside the per-project cache so its index survives for ``query``.
+    ``reuse_embeddings=False`` (``index --force``) installs no embedding seed,
+    so every chunk is re-encoded."""
     if retriever_name == "pi-serini":
         ctor_kwargs = resolve_ctor_kwargs("pi-serini", PiSeriniRetriever, params)
         return PiSeriniRetriever(index_path=index_dir(root) / "lucene", **ctor_kwargs)
@@ -325,7 +333,7 @@ def _make_retriever(
     # Dense retrievers reuse embeddings from the previous cache (read lazily,
     # before it is overwritten).
     setter = getattr(retriever, "set_embedding_seed", None)
-    if setter is not None:
+    if setter is not None and reuse_embeddings:
         prefer = "hybrid" if retriever_name == "hybrid" else "turbovec"
         setter(functools.partial(iter_embedding_seeds, root, prefer))
     return retriever
@@ -530,9 +538,11 @@ class _IndexAllContext:
         self,
         root: Path,
         loader_kw: Optional[Dict[str, Any]],
+        reuse_embeddings: bool = True,
     ) -> None:
         self.root = root
         self.loader_kw = loader_kw
+        self.reuse_embeddings = reuse_embeddings
         self.fp_memo: Dict[str, str] = {}
         self.docs_key: Optional[Tuple[str, Optional[ChunkingPolicy]]] = None
         self.docs: Any = None
@@ -557,7 +567,9 @@ class _IndexAllContext:
         optional extras are missing."""
         fingerprint = fingerprint_memoized(self.root, self.fp_memo, **(self.loader_kw or {}))
         docs = self._documents(name, policy)
-        retriever = _make_retriever(self.root, name, params)
+        retriever = _make_retriever(
+            self.root, name, params, reuse_embeddings=self.reuse_embeddings
+        )
         if name == "hybrid":
             _index_hybrid(retriever, docs, self.built)
         else:
@@ -589,7 +601,7 @@ def _index_all(
     applied identically to every strategy, as before.
     """
     lexical_failed = False
-    ctx = _IndexAllContext(root, loader_kw)
+    ctx = _IndexAllContext(root, loader_kw, reuse_embeddings=not force)
     for name in _DEFAULT_INDEX_SET:
         if not force and _up_to_date_message(
             root, name, params, loader_kw, fingerprint_memo=ctx.fp_memo
@@ -656,7 +668,9 @@ def _cmd_index(args: argparse.Namespace) -> int:
     if params is None:
         params, corpus_stats, policy = _params_for_rebuild(root, args.retriever, None)
     fingerprint = compute_fingerprint(root, **loader_kw)
-    retriever = _make_retriever(root, args.retriever, params)
+    retriever = _make_retriever(
+        root, args.retriever, params, reuse_embeddings=not args.force
+    )
     documents = _documents_for(root, args.retriever, policy, loader_kw)
     _check_lexical_ctx_guard(args.retriever, documents, args.allow_large_context)
     retriever.index(documents)

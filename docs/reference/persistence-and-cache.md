@@ -122,6 +122,16 @@ if nothing changed, the embedding model is not even loaded until a query
 needs it. `bit_width` does not affect reuse (stored vectors are
 pre-quantization); a different `model_name` means no reuse. A seed that is
 missing, corrupt or at an older schema is ignored and everything is encoded.
+A seed whose vectors are unusable (NaN, infinity, or an absolute value of
+1e16 or more) is rejected the same way, so plain `index`, `--force` and
+`query` recover by themselves; with several candidates, the next one is tried.
+
+`index --force` never reuses embeddings: every chunk is re-encoded. In a
+`--retriever all --force` run, `hybrid` still adopts the `turbovec` arm built
+in that same run rather than embedding twice. Limit: reuse is keyed on
+`model_name` alone, so without `--force` replaced weights under an unchanged
+`model_name` (for example a local model directory) are not detected and old
+vectors are kept. After replacing a local model, run `index --force`.
 
 ## Freshness check (fast path)
 
@@ -140,7 +150,8 @@ change the cache format (see the [changelog](../changelog.md), 0.12.1).
 ## `--force` / `--stale-ok` semantics
 
 - **`index --force`**: rebuild unconditionally, even if a fresh (non-stale)
-  cache already exists. Without `--force`, `index` checks for an existing,
+  cache already exists, and re-embed every chunk instead of reusing cached
+  vectors (see [Embedding reuse](#embedding-reuse)). Without `--force`, `index` checks for an existing,
   non-stale cache first and skips the rebuild if found (the "fast path").
   `index --auto` or hyperparameter flags whose values differ from the
   recorded `hyperparams` trigger a rebuild even without `--force`.
