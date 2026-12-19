@@ -62,18 +62,48 @@ class TestCachePairing(unittest.TestCase):
 
     def test_crash_between_data_and_meta_is_not_loadable(self) -> None:
         self._save()
-        real = persistence._atomic_write_json
+        real = os.replace
 
-        def killed_before_meta(path, data):
-            if "meta" in path.name:
+        def killed_before_meta(src, dst):
+            if "meta" in pathlib.Path(dst).name:
                 raise KeyboardInterrupt
-            real(path, data)
+            real(src, dst)
 
-        with mock.patch.object(persistence, "_atomic_write_json", killed_before_meta):
+        with mock.patch.object(persistence.os, "replace", killed_before_meta):
             with self.assertRaises(KeyboardInterrupt):
                 self._save("other")
         self.assertFalse(cache_is_loadable(self.root))
-        self.assertIsNone(load_index(self.root))
+        with mock.patch.object(LexicalRetriever, "from_dict") as from_dict:
+            self.assertIsNone(load_index(self.root))
+        from_dict.assert_not_called()
+
+    def test_mismatch_is_detected_without_parsing_the_data_file(self) -> None:
+        self._save()
+        meta_path = self.dir / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta_path.write_text(json.dumps(dict(meta, build_id="0")), encoding="utf-8")
+        data_size = len((self.dir / "lexical.json").read_text(encoding="utf-8"))
+        real, sizes = json.loads, []
+
+        def loads(text, **kw):
+            sizes.append(len(text))
+            return real(text, **kw)
+
+        with mock.patch.object(persistence.json, "loads", loads):
+            self.assertIsNone(load_index(self.root))
+        self.assertNotIn(data_size, sizes)
+
+    def test_both_files_are_complete_before_either_is_replaced(self) -> None:
+        self.dir.mkdir(parents=True)
+        real, pending = os.replace, []
+
+        def replace(src, dst):
+            pending.append(len(list(self.dir.glob("*.tmp"))))
+            real(src, dst)
+
+        with mock.patch.object(persistence.os, "replace", replace):
+            self._save()
+        self.assertEqual(pending, [2, 1])
 
     def test_pair_without_ids_still_loads_but_one_sided_id_does_not(self) -> None:
         self._save()
@@ -90,14 +120,16 @@ class TestCachePairing(unittest.TestCase):
         self._save()
         meta_path = self.dir / "meta.json"
         final = meta_path.read_text(encoding="utf-8")
-        meta_path.write_text(json.dumps(dict(json.loads(final), build_id="0")), encoding="utf-8")
+        older = json.dumps(dict(json.loads(final), build_id="0"))
         self.sleep.side_effect = lambda _s: meta_path.write_text(final, encoding="utf-8")
-        self.assertIsNotNone(load_index(self.root))
+        for check in (load_index, cache_is_loadable):
+            meta_path.write_text(older, encoding="utf-8")
+            self.assertTrue(check(self.root))
 
     def test_interleaved_builders_never_leave_a_wrong_fresh_cache(self) -> None:
         """A indexes the old text, then saves in between B's two writes."""
         a_loaded, b_wrote_data, a_done = (threading.Event() for _ in range(3))
-        real_docs, real_write = cli._documents_for, persistence._atomic_write_json
+        real_docs, real_replace = cli._documents_for, os.replace
 
         def docs(*args, **kw):
             result = real_docs(*args, **kw)
@@ -106,11 +138,11 @@ class TestCachePairing(unittest.TestCase):
                 b_wrote_data.wait(10)
             return result
 
-        def write(path, data):
-            if threading.current_thread().name == "B" and "meta" in path.name:
+        def replace(src, dst):
+            if threading.current_thread().name == "B" and "meta" in pathlib.Path(dst).name:
                 b_wrote_data.set()
                 a_done.wait(10)
-            real_write(path, data)
+            real_replace(src, dst)
 
         def build():
             cli._build_and_save(self.root, "lexical")
@@ -118,7 +150,7 @@ class TestCachePairing(unittest.TestCase):
                 a_done.set()
 
         with mock.patch.object(cli, "_documents_for", docs), mock.patch.object(
-            persistence, "_atomic_write_json", write
+            persistence.os, "replace", replace
         ):
             a, b = (threading.Thread(target=build, name=n) for n in "AB")
             a.start()
@@ -170,7 +202,9 @@ class TestCachePairing(unittest.TestCase):
             for value in (None, 5, "x", [None], {"a": 1}):
                 with self.subTest(key=key, value=value):
                     path.write_text(json.dumps({**good, key: value}), encoding="utf-8")
-                    load_index(self.root)  # must not raise
+                    loaded = load_index(self.root)  # must not raise
+                    if key in ("schema", "build_id"):
+                        self.assertIsNone(loaded)
         path.write_text("[1]", encoding="utf-8")
         self.assertIsNone(load_index(self.root))
 

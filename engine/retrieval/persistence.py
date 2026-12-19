@@ -87,8 +87,8 @@ _CHUNKING_PARAM_KEYS = frozenset(f.name for f in dataclasses.fields(ChunkingPoli
 #: Age after which a leftover ``.tmp`` file is considered abandoned.
 _ORPHAN_TMP_SECONDS = 24 * 3600
 
-#: ``load_index`` re-reads a mismatched data/meta pair this many times: the
-#: usual cause is a builder that is between its two writes right now.
+#: A mismatched data/meta pair is re-checked this many times: the cause may be
+#: a builder that is between its two ``os.replace`` calls right now.
 _PAIR_READ_ATTEMPTS = 3
 _PAIR_RETRY_SECONDS = 0.05
 
@@ -194,19 +194,24 @@ def compute_fingerprint(root: "os.PathLike[str] | str", **loader_kw: Any) -> str
     return digest.hexdigest()
 
 
-def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    """Write *data* as JSON to *path* atomically (tmp file + ``os.replace``).
+def _atomic_write_json(*files: Tuple[Path, Dict[str, Any]]) -> None:
+    """Write each ``(path, data)`` as JSON atomically (tmp file + ``os.replace``).
 
-    The tmp name is unique per call: with a shared one, a second builder
-    could truncate the file the first is about to move into place.
+    Every tmp file is complete before the first is moved into place, so
+    several files change over within moments of each other, in the given
+    order. Tmp names are unique per call: with a shared one, a second builder
+    could truncate the file the first is about to move.
     """
-    tmp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp_paths = [path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp") for path, _data in files]
     try:
-        tmp_path.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp_path, path)
+        for tmp_path, (_path, data) in zip(tmp_paths, files):
+            tmp_path.write_text(json.dumps(data), encoding="utf-8")
+        for tmp_path, (path, _data) in zip(tmp_paths, files):
+            os.replace(tmp_path, path)
     except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
+        for tmp_path in tmp_paths:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
         raise
 
 
@@ -298,7 +303,6 @@ def save_index(
     # ``schema`` then ``build_id`` lead the file: ``cache_is_loadable`` reads
     # both from its first bytes.
     data = {"schema": payload["schema"], "build_id": build_id, **payload}
-    _atomic_write_json(directory / data_filename, data)
 
     units = data.get("units", [])
     file_count = len({u["source_path"] for u in units}) if units else 0
@@ -318,7 +322,7 @@ def save_index(
         meta["corpus_stats"] = corpus_stats
     if loader_kw is not None:
         meta["loader_kw"] = _serializable_loader_kw(loader_kw)
-    _atomic_write_json(directory / meta_filename, meta)
+    _atomic_write_json((directory / data_filename, data), (directory / meta_filename, meta))
 
     return directory
 
@@ -338,12 +342,13 @@ def load_index(
     data_filename, meta_filename, retriever_cls = _layout(retriever_name)
     directory = index_dir(root)
     try:
-        for attempt in range(_PAIR_READ_ATTEMPTS):
-            if attempt:
-                time.sleep(_PAIR_RETRY_SECONDS)
+        for _attempt in range(_PAIR_READ_ATTEMPTS):
+            # Cheap check first: never parse a big file just to discard it.
+            if not _pair_matches(directory / data_filename, directory / meta_filename):
+                return None
             data = json.loads((directory / data_filename).read_text(encoding="utf-8"))
             meta = json.loads((directory / meta_filename).read_text(encoding="utf-8"))
-            # Caches from before ``build_id`` existed have it in neither file.
+            # Compare again: a builder may have replaced one since the check.
             if data.get("build_id") == meta.get("build_id"):
                 break
         else:
@@ -377,6 +382,22 @@ _HEAD_BYTES = 4096
 _SCHEMA_HEAD_RE = re.compile(rb'\{"schema": (\d+)[,}]')
 _BUILD_ID_HEAD_RE = re.compile(rb'\{"schema": \d+, "build_id": "([0-9a-f]+)"')
 _INDEX_DIR_HEAD_RE = re.compile(rb'"index_dir": (null|"(?:[^"\\]|\\.)*")')
+
+
+def _pair_matches(data_path: Path, meta_path: Path) -> bool:
+    """Whether data and meta come from the same build, reading only the head
+    of the data file. Caches from before ``build_id`` existed have it in
+    neither file and match. Raises ``OSError``/``ValueError`` if unreadable."""
+    for attempt in range(_PAIR_READ_ATTEMPTS):
+        if attempt:
+            time.sleep(_PAIR_RETRY_SECONDS)
+        with open(data_path, "rb") as handle:
+            head = _BUILD_ID_HEAD_RE.match(handle.read(_HEAD_BYTES))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta_id = meta.get("build_id") if isinstance(meta, dict) else None
+        if (head.group(1).decode("ascii") if head else None) == meta_id:
+            return True
+    return False
 
 
 def _modules_available(modules: Tuple[str, ...]) -> bool:
@@ -413,7 +434,7 @@ def cache_is_loadable(root: "os.PathLike[str] | str", retriever_name: str = "lex
     head is not detected here; the query path still performs a full
     ``load_index`` and rebuilds on failure.
     """
-    data_filename, _meta_filename, retriever_cls = _layout(retriever_name)
+    data_filename, meta_filename, retriever_cls = _layout(retriever_name)
     try:
         with open(index_dir(root) / data_filename, "rb") as handle:
             head = handle.read(_HEAD_BYTES)
@@ -423,11 +444,12 @@ def cache_is_loadable(root: "os.PathLike[str] | str", retriever_name: str = "lex
     loadable = getattr(retriever_cls, "LOADABLE_SCHEMAS", frozenset({retriever_cls.SCHEMA_VERSION}))
     if match is None or int(match.group(1)) not in loadable:
         return False
-    meta = read_meta(root, retriever_name)
-    if meta is not None:
-        build_id = _BUILD_ID_HEAD_RE.match(head)
-        if (build_id.group(1).decode("ascii") if build_id else None) != meta.get("build_id"):
+    directory = index_dir(root)
+    try:
+        if not _pair_matches(directory / data_filename, directory / meta_filename):
             return False
+    except (OSError, ValueError):
+        pass  # no readable meta to compare with; callers check the meta themselves
     if not _modules_available(tuple(getattr(retriever_cls, "REQUIRED_MODULES", ()))):
         return False
     if retriever_name == "pi-serini":

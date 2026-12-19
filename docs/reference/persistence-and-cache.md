@@ -115,7 +115,10 @@ as "no usable cache"), never a partially-written one.
 Data and meta are two files, so `save_index` stamps both with one random
 `build_id`. If the ids differ, because a build was killed between the two
 writes or two processes built at once, the pair is treated as unusable and
-the next `index` or `query` rebuilds it. Caches with no `build_id` in either
+the next `index` or `query` rebuilds it, even with `--stale-ok`. For an
+explicit `--retriever lexical+ctx` that rebuild issues LLM calls, as it does
+for a stale cache. Both files are fully written before either is moved into
+place, so the gap in which this can happen is very short. Caches with no `build_id` in either
 file (older versions) still load. There is no cross-process lock: concurrent
 builds are safe but may repeat work. The Lucene directory of `pi-serini` is
 rebuilt in place and is not covered by this check. `.tmp` files left by a
