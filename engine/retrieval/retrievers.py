@@ -344,6 +344,12 @@ class TurbovecRetriever:
         """Number of indexed chunks (== ``len(to_dict()["docids"])``)."""
         return len(self._docids)
 
+    @property
+    def embedding_stats(self) -> Dict[str, int]:
+        """``{"reused": chunks, "encoded": unique texts}`` of the last
+        ``index()``; empty if this instance was loaded, not built."""
+        return dict(self._reuse_stats)
+
     def _require_backends(self):
         try:
             from sentence_transformers import SentenceTransformer  # type: ignore
@@ -411,6 +417,18 @@ class TurbovecRetriever:
         previous cache is read before it is overwritten."""
         self._seed_provider = provider
 
+    @staticmethod
+    def _vectors_usable(vectors: Any) -> bool:
+        """False if any value is NaN/inf or ``|v| >= 1e16`` (what
+        ``TurboQuantIndex.add`` rejects). Chunked to avoid a full-size copy."""
+        import numpy as np  # provided by the turbovec/local extras
+
+        for start in range(0, vectors.shape[0], 4096):
+            # NaN propagates through max, so ``not (max < limit)`` also catches it
+            if not float(np.abs(vectors[start:start + 4096]).max()) < 1e16:
+                return False
+        return True
+
     def _decode_one_seed(self, data: Any) -> Optional[Dict[str, Any]]:
         """Decode one candidate payload, or ``None`` if unusable here."""
         if not isinstance(data, dict) or data.get("model_name") != self._model_name:
@@ -419,7 +437,7 @@ class TurbovecRetriever:
         if not hashes:
             return None
         vectors = self._decode_vectors(data["vectors"])
-        if vectors.shape[0] != len(hashes):
+        if vectors.shape[0] != len(hashes) or not self._vectors_usable(vectors):
             return None
         rows: Dict[str, int] = {}
         for row, h in enumerate(hashes):
@@ -501,6 +519,10 @@ class TurbovecRetriever:
     def _index_empty(self, SentenceTransformer: Any, TurboQuantIndex: Any) -> None:
         self._embedder = SentenceTransformer(self._model_name)
         vectors = self._encode([])
+        if vectors.ndim != 2:
+            # sentence-transformers returns shape (0,) for no input, which
+            # loses the dimension; encode a throwaway text to learn it.
+            vectors = self._encode([" "])[:0]
         self._vectors = vectors
         self._text_hashes = []
         self._reuse_stats = {"reused": 0, "encoded": 0}
@@ -826,6 +848,11 @@ class HybridRetriever:
     def doc_count(self) -> int:
         """Number of indexed chunks (== ``len(to_dict()["docids"])``)."""
         return len(self._lexical._docids)
+
+    @property
+    def embedding_stats(self) -> Dict[str, int]:
+        """The dense arm's ``embedding_stats``."""
+        return dict(getattr(self._dense, "embedding_stats", {}))
 
     def set_embedding_seed(
         self, provider: Optional[Callable[[], _SeedResult]]

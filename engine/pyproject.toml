@@ -39,7 +39,8 @@ pyserini = ["pyserini"]
 # parses several real source files sequentially in one process — bisected
 # to tree-sitter itself (0.24.0-0.25.2 are all clean; tree-sitter-language-
 # pack version is not implicated). See retrieval/ast_chunker.py::chunk_code.
-treesitter = ["tree-sitter>=0.24,<0.26", "tree-sitter-language-pack"]
+# tree-sitter-language-pack is capped below 2: 2.x removed get_parser.
+treesitter = ["tree-sitter>=0.24,<0.26", "tree-sitter-language-pack>=1,<2"]
 # PDF text extraction (sidecar-transcript indexing). pypdf is pure Python
 # with zero deps on py3.11+ (BSD-3); capped below 7 as a routine major-bump
 # guard, same convention as the treesitter pin above.

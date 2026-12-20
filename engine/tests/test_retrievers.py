@@ -438,6 +438,53 @@ class TestHybridAdoptArms(unittest.TestCase):
             hybrid.adopt_arms(_documents(), dense=_StubDense(bit_width=2))
 
 
+@unittest.skipUnless(_NUMPY_INSTALLED, "numpy not installed")
+class TestTurbovecPoisonedSeed(unittest.TestCase):
+    def setUp(self) -> None:
+        _FakeST.encode_calls = []
+        patcher = mock.patch.object(
+            TurbovecRetriever, "_require_backends", return_value=(_FakeST, _FakeTQI)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _poisoned(texts, value):
+        r = TurbovecRetriever(model_name="m")
+        r.index(_chunk_docs(texts))
+        vecs = r._vectors.copy()
+        vecs[0, 0] = value
+        seed = r.to_dict()
+        seed["vectors"] = TurbovecRetriever._encode_vectors(vecs)
+        return seed
+
+    def test_unusable_values_reject_seed_and_encode_everything(self) -> None:
+        for value in (float("nan"), float("inf"), -float("inf"), 1e17):
+            seed = self._poisoned(["one", "two"], value)
+            _FakeST.encode_calls = []
+            r = TurbovecRetriever(model_name="m")
+            r.set_embedding_seed(lambda: seed)
+            r.index(_chunk_docs(["one", "two"]))
+            self.assertEqual(_FakeST.encode_calls, [["one", "two"]], value)
+            self.assertTrue(np.isfinite(r._vectors).all())
+
+    def test_bad_first_candidate_falls_through_to_good_second(self) -> None:
+        bad = self._poisoned(["one", "two"], float("nan"))
+        good = TurbovecRetriever(model_name="m")
+        good.index(_chunk_docs(["one", "two"]))
+        _FakeST.encode_calls = []
+        r = TurbovecRetriever(model_name="m")
+        r.set_embedding_seed(lambda: iter([bad, good.to_dict()]))
+        r.index(_chunk_docs(["one", "two", "new"]))
+        self.assertEqual(_FakeST.encode_calls, [["new"]])
+
+    def test_check_is_chunked_and_catches_late_rows(self) -> None:
+        vecs = np.zeros((9000, 2), dtype=np.float32)
+        self.assertTrue(TurbovecRetriever._vectors_usable(vecs))
+        vecs[8999, 1] = np.nan
+        self.assertFalse(TurbovecRetriever._vectors_usable(vecs))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -470,6 +517,9 @@ class _FakeTQI:
         self.data = np.zeros((0, dim), dtype=np.float32)
 
     def add(self, vectors):
+        # mirror turbovec: reject NaN/inf and |value| >= 1e16
+        if not np.all(np.abs(vectors) < 1e16):
+            raise ValueError("invalid input value (must be finite and |value| < 1e16)")
         self.data = np.vstack([self.data, vectors])
 
     def search(self, q, k):

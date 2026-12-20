@@ -36,6 +36,11 @@ from retrieval.project_loader import load_chunk_documents  # noqa: E402
 from retrieval.retrievers import LexicalRetriever, TurbovecRetriever  # noqa: E402
 
 try:
+    import numpy as np
+except ImportError:  # only used by tests skipped without numpy
+    np = None
+
+try:
     import turbovec  # noqa: F401
 
     _TURBOVEC_INSTALLED = True
@@ -1493,8 +1498,8 @@ class TestIndexPerf(unittest.TestCase):
         self.dense_arms: list = []
         real_make = cli._make_retriever
 
-        def fake_make(root, name, params=None):
-            retriever = real_make(root, name, params)
+        def fake_make(root, name, params=None, **kw):
+            retriever = real_make(root, name, params, **kw)
             if name == "turbovec":
                 dense = _StubDense(retriever._model_name, retriever._bit_width)
                 self.dense_arms.append(dense)
@@ -1522,7 +1527,9 @@ class TestIndexPerf(unittest.TestCase):
         return sum(d.index_calls for d in self.dense_arms)
 
     def _read(self, name: str):
-        return json.loads((index_dir(self.root) / name).read_text(encoding="utf-8"))
+        data = json.loads((index_dir(self.root) / name).read_text(encoding="utf-8"))
+        data.pop("build_id")  # random per save
+        return data
 
     def _index(self, *extra: str):
         return _run(["index", "--root", str(self.root), *extra])
@@ -1592,8 +1599,8 @@ class TestIndexPerf(unittest.TestCase):
         real = cli._make_retriever  # the patched factory
         calls = []
 
-        def mismatched(root, name, params=None):
-            retriever = real(root, name, params)
+        def mismatched(root, name, params=None, **kw):
+            retriever = real(root, name, params, **kw)
             calls.append(name)
             if name == "hybrid":
                 retriever._dense._bit_width = 8  # arms no longer compatible
@@ -1718,12 +1725,121 @@ class TestIncrementalTurbovecCli(unittest.TestCase):
         v2 = {"schema": 2, "model_name": data["model_name"], "bit_width": data["bit_width"],
               "docids": data["docids"], "units": data["units"], "vectors": vecs}
         path.write_text(json.dumps(v2), encoding="utf-8")
+        meta_path = index_dir(self.root) / "turbovec.meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        del meta["build_id"]  # a real v2 cache has it in neither file
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
         _FakeST.encode_calls = []
         _code, out = self._index()
         self.assertIn("up to date", out)
         retriever = cli._load_or_rebuild(self.root, "turbovec", False)
         self.assertIsNone(retriever._text_hashes)
         self.assertEqual(_FakeST.encode_calls, [])
+
+    # -- --force must re-embed everything; poisoned/changed caches recover ----
+
+    def _encoded(self) -> int:
+        return sum(len(c) for c in _FakeST.encode_calls)
+
+    def _poison_cache(self, name: str, value: float) -> None:
+        path = index_dir(self.root) / name
+        data = json.loads(path.read_text(encoding="utf-8"))
+        node = data["dense"] if name == "hybrid.json" else data
+        vecs = TurbovecRetriever._decode_vectors(node["vectors"])
+        vecs[0, 0] = value
+        node["vectors"] = TurbovecRetriever._encode_vectors(vecs)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_output_reports_reuse(self) -> None:
+        _code, out = self._index("--force")
+        self.assertIn("embeddings: 0 reused, 2 encoded", out)
+        _write(self.root / "c.txt", "gamma entirely new text")
+        _code, out = self._index()
+        self.assertIn("embeddings: 2 reused, 1 encoded", out)
+
+    def test_output_says_when_hybrid_shares_turbovec_arm(self) -> None:
+        _code, out = _run(["index", "--root", str(self.root), "--force"])
+        self.assertIn("turbovec: indexed 2 chunks  embeddings: 0 reused, 2 encoded", out)
+        self.assertIn("hybrid: indexed 2 chunks  embeddings: shared with turbovec", out)
+        lexical = next(x for x in out.splitlines() if x.startswith("lexical:"))
+        self.assertNotIn("embeddings", lexical)
+
+    def test_stale_hybrid_does_not_shadow_newer_turbovec(self) -> None:
+        def index(name: str) -> None:
+            _run(["index", "--root", str(self.root), "--retriever", name])
+
+        index("hybrid")
+        _write(self.root / "c.txt", "gamma entirely new text")
+        os.utime(index_dir(self.root) / "hybrid.json", ns=(1, 1))
+        index("turbovec")
+        _FakeST.encode_calls = []
+        index("hybrid")
+        self.assertEqual(self._encoded(), 0)
+
+    def test_force_reencodes_everything_despite_valid_cache(self) -> None:
+        for retriever in ("turbovec", "hybrid"):
+            _run(["index", "--root", str(self.root), "--retriever", retriever, "--force"])
+            _FakeST.encode_calls = []
+            _run(["index", "--root", str(self.root), "--retriever", retriever, "--force"])
+            self.assertEqual(self._encoded(), 2, retriever)
+
+    def test_force_all_reencodes_once_and_hybrid_adopts_turbovec(self) -> None:
+        _run(["index", "--root", str(self.root), "--force"])
+        self.assertEqual(self._encoded(), 2)
+        _FakeST.encode_calls = []
+        _run(["index", "--root", str(self.root), "--force"])
+        self.assertEqual(self._encoded(), 2)
+
+    def test_non_force_rebuild_still_reuses(self) -> None:
+        self._index("--force")
+        _FakeST.encode_calls = []
+        _write(self.root / "c.txt", "volcanoes erupt molten rock")
+        _bump_mtime(self.root / "c.txt")
+        self._index()
+        self.assertEqual(self._encoded(), 1)
+
+    def test_force_recovers_same_model_name_with_changed_dimension(self) -> None:
+        self._index("--force")
+
+        class _Fake16(_FakeST):
+            def encode(self, texts, **_kw):
+                return np.ones((len(texts), 16), dtype=np.float64) / 4.0
+
+        with mock.patch.object(
+            TurbovecRetriever, "_require_backends", return_value=(_Fake16, _FakeTQI)
+        ):
+            code, _out = self._index("--force")
+            self.assertEqual(code, 0)
+            code, out = _run(["query", "routers", "--root", str(self.root),
+                              "--retriever", "turbovec"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads((index_dir(self.root) / "turbovec.json").read_text())
+                         ["vectors"]["shape"], [2, 16])
+
+    def test_poisoned_seed_recovers_via_index_force_and_query(self) -> None:
+        for value in (float("nan"), float("inf"), 1e17):
+            for mode in ("index", "force", "query"):
+                self._index("--force")
+                self._poison_cache("turbovec.json", value)
+                _FakeST.encode_calls = []
+                if mode == "query":
+                    _bump_mtime(self.root / "a.txt")  # stale -> query rebuilds
+                    code, _out = _run(["query", "routers", "--root", str(self.root),
+                                       "--retriever", "turbovec"])
+                else:
+                    if mode == "index":
+                        _bump_mtime(self.root / "a.txt")
+                    code, _out = self._index(*(["--force"] if mode == "force" else []))
+                self.assertEqual(code, 0, (value, mode))
+                # the query path also encodes the query text itself
+                self.assertEqual(self._encoded(), 3 if mode == "query" else 2, (value, mode))
+
+    def test_poisoned_hybrid_seed_recovers(self) -> None:
+        _run(["index", "--root", str(self.root), "--retriever", "hybrid", "--force"])
+        self._poison_cache("hybrid.json", float("nan"))
+        _bump_mtime(self.root / "a.txt")
+        code, _out = _run(["index", "--root", str(self.root), "--retriever", "hybrid"])
+        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

@@ -985,9 +985,14 @@ class TestEmbeddingSeedAndBinaryVectors(unittest.TestCase):
         dense = {"schema": 3, "model_name": "hy", "text_sha256": ["h"], "vectors": {}}
         self._put("turbovec.json", json.dumps(tv))
         self._put("hybrid.json", json.dumps({"schema": 4, "dense": dense}))
+        turbovec, hybrid = (index_dir(self.root) / f"{n}.json" for n in ("turbovec", "hybrid"))
+        for path in (turbovec, hybrid):  # same age: *prefer* decides
+            os.utime(path, ns=(10**9, 10**9))
         self.assertEqual(load_embedding_seed(self.root), tv)
         self.assertEqual(load_embedding_seed(self.root, "hybrid"), dense)
         self.assertEqual(list(iter_embedding_seeds(self.root, "hybrid")), [dense, tv])
+        os.utime(turbovec, ns=(2 * 10**9, 2 * 10**9))  # newer wins over *prefer*
+        self.assertEqual(list(iter_embedding_seeds(self.root, "hybrid")), [tv, dense])
 
     def test_seed_corrupt_or_hashless_returns_none(self) -> None:
         self._put("turbovec.json", '{"schema": 3, "model_name": "m", broken')

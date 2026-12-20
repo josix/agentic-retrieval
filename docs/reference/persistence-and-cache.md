@@ -69,6 +69,7 @@ If `turbovec` was already up to date and not rebuilt, `hybrid` builds fully.
 | `fingerprint` | `str` | SHA-256 fingerprint of the corpus at index time (see below) |
 | `corpus_root` | `str` | Resolved, absolute POSIX path of the indexed root |
 | `created_at` | `str` | UTC timestamp, `%Y-%m-%dT%H:%M:%SZ` |
+| `build_id` | `str` | Random id shared with the data file written by the same build (see [Atomic writes](#atomic-writes)); absent in caches written before it was introduced |
 | `engine_version` | `str` | `retrieval.__version__` at index time |
 | `doc_count` | `int` | Number of indexed **chunks** (one chunk-Document per span, docid `"{path}:{start}-{end}"`) — despite the name, this is a chunk count, not a file count |
 | `file_count` | `int` | Number of distinct source files those chunks came from (`len(set(unit["source_path"] for unit in units))`); usually smaller than `doc_count` once a file yields more than one chunk |
@@ -105,23 +106,45 @@ one is available now, and — when the caller passes hyperparameters (`index
 ## Atomic writes
 
 Every cache JSON file (data and meta alike) is written atomically:
-`_atomic_write_json` writes to a `.tmp` sibling file, then calls
+`_atomic_write_json` writes to a uniquely named `.tmp` sibling file, then calls
 `os.replace()` to move it into place. A crash mid-write never leaves a
 half-written cache file for a future `load_index` to trip over — a
 corrupt/incomplete JSON file causes `load_index` to return `None` (treated
 as "no usable cache"), never a partially-written one.
 
+Data and meta are two files, so `save_index` stamps both with one random
+`build_id`. If the ids differ, because a build was killed between the two
+writes or two processes built at once, the pair is treated as unusable and
+the next `index` or `query` rebuilds it, even with `--stale-ok`. For an
+explicit `--retriever lexical+ctx` that rebuild issues LLM calls, as it does
+for a stale cache. Both files are fully written before either is moved into
+place, so the gap in which this can happen is very short. Caches with no `build_id` in either
+file (older versions) still load. There is no cross-process lock: concurrent
+builds are safe but may repeat work. The Lucene directory of `pi-serini` is
+rebuilt in place and is not covered by this check. `.tmp` files left by a
+killed build are deleted by a later build once they are a day old.
+
 ## Embedding reuse
 
 `turbovec` and `hybrid` rebuilds do not re-embed unchanged chunks. Each chunk
 is keyed by `(model_name, sha256(chunk text))`; before a rebuild overwrites
-the cache, the previous `turbovec.json` (else `hybrid.json`'s dense arm) is
-read as a seed and the vectors of every chunk whose key matches are copied
+the cache, the more recently written of `turbovec.json` and `hybrid.json`'s
+dense arm (else the other one, if the first is unusable) is read as a seed and the vectors of every chunk whose key matches are copied
 byte-for-byte. Only new or changed chunk texts are encoded (duplicates once);
 if nothing changed, the embedding model is not even loaded until a query
 needs it. `bit_width` does not affect reuse (stored vectors are
 pre-quantization); a different `model_name` means no reuse. A seed that is
 missing, corrupt or at an older schema is ignored and everything is encoded.
+A seed whose vectors are unusable (NaN, infinity, or an absolute value of
+1e16 or more) is rejected the same way, so plain `index`, `--force` and
+`query` recover by themselves; with several candidates, the next one is tried.
+
+`index --force` never reuses embeddings: every chunk is re-encoded. In a
+`--retriever all --force` run, `hybrid` still adopts the `turbovec` arm built
+in that same run rather than embedding twice. Limit: reuse is keyed on
+`model_name` alone, so without `--force` replaced weights under an unchanged
+`model_name` (for example a local model directory) are not detected and old
+vectors are kept. After replacing a local model, run `index --force`.
 
 ## Freshness check (fast path)
 
@@ -140,7 +163,8 @@ change the cache format (see the [changelog](../changelog.md), 0.12.1).
 ## `--force` / `--stale-ok` semantics
 
 - **`index --force`**: rebuild unconditionally, even if a fresh (non-stale)
-  cache already exists. Without `--force`, `index` checks for an existing,
+  cache already exists, and re-embed every chunk instead of reusing cached
+  vectors (see [Embedding reuse](#embedding-reuse)). Without `--force`, `index` checks for an existing,
   non-stale cache first and skips the rebuild if found (the "fast path").
   `index --auto` or hyperparameter flags whose values differ from the
   recorded `hyperparams` trigger a rebuild even without `--force`.

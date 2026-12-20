@@ -17,6 +17,31 @@ both.
   float lists (64k x 384 cache loads in under 1 s in testing). Older caches
   still load and serve queries; the next rebuild re-embeds once and writes
   the new schema.
+- **\[engine\] `index --force` re-embeds everything** -- `--force` no longer
+  seeds from the previous cache (single retriever and `--retriever all`,
+  including MCP `index_project(force=True)`); `hybrid` still adopts the
+  `turbovec` arm built in the same `all` run. Reuse is keyed on `model_name`
+  only, so without `--force` swapped weights under the same name are not
+  detected: use `--force` after replacing a local model.
+- **\[engine\] Unusable seed vectors are rejected** -- a seed containing NaN,
+  inf or values with `|v| >= 1e16` is skipped (next candidate, else full
+  encode) instead of failing the build; `index`, `--force` and `query`
+  recover without deleting the cache.
+- **\[engine\] Mismatched caches are detected** -- data and meta files carry a
+  shared `build_id`; a pair left by a killed build or by two concurrent
+  builds is rebuilt instead of being reported as up to date. Temp files are
+  now unique per writer, so concurrent builds no longer fail with
+  `FileNotFoundError` or expose a half-written file.
+- **\[engine\] Malformed caches rebuild** -- wrong-typed values in a cache
+  file no longer escape `load_index` as `TypeError`/`AttributeError`.
+- **\[engine\] Newest embedding seed wins** -- a stale `hybrid.json` no longer
+  shadows a newer `turbovec.json` (or the reverse).
+- **\[cli\] Reuse is reported** -- `index` prints how many embeddings were
+  reused and encoded.
+- **\[engine\] Empty corpora** -- `turbovec`/`hybrid` no longer fail with
+  "tuple index out of range" when there is nothing to index.
+- **\[packaging\]** Cap `tree-sitter-language-pack` below 2 (2.x removed
+  `get_parser`).
 - **\[docs\]** Document embedding reuse and the v2 -> v3 cache schema in
   `reference/persistence-and-cache.md`.
 

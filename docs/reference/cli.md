@@ -46,7 +46,7 @@ Build and persist an index for a project root.
 | `--root ROOT` | `RETRIEVAL_ROOT` env, then cwd | Project root to index |
 | `--retriever {all,lexical,lexical+ctx,turbovec,pi-serini,hybrid,treesitter}` | **`all`** | Retriever(s) to build |
 | `--tokenizer {plain,code,cjk}` | `plain` (or the `--auto` pick) | Lexical tokenizer. `code` adds identifier subtokens; `cjk` emits character bigrams for Chinese/Japanese/Korean runs (use for PO translation memories). Applies to `lexical`, `treesitter` and the hybrid lexical arm; `pi-serini` ignores it. Persisted and sticky like the other hyperparameters. `--auto` picks `cjk` when CJK characters are at least 10% of word characters |
-| `--force` | off | Rebuild even if a fresh (non-stale) cache already exists |
+| `--force` | off | Rebuild even if a fresh (non-stale) cache already exists, and re-embed every chunk (no vector reuse). Use it after replacing a local embedding model: without it, weights swapped under an unchanged model name are not detected |
 | `--auto` | off | Auto-derive hyperparameters from corpus signals (see [`tune`](#tune)); explicit flags below still override |
 | `--target-chars N` | static default (see below) | Chunk-size bucket (`default_chars`) for files not matched by `--config-chars`/`--code-chars`. Prose files (`.md`, `.markdown`, `.rst`, `.txt`) use the separate `prose_chars` bucket and are not resized by this flag. Applies to every strategy |
 | `--config-chars N` | static default (see below) | Chunk-size bucket for config files (`config_chars`). Applies to every strategy |
@@ -111,7 +111,9 @@ With no `--retriever` (or `--retriever all`), `index` builds each strategy in
 For each strategy, in order: if a fresh cache exists and `--force` wasn't
 passed, prints `<name>: up to date (use --force to rebuild)` and moves on;
 otherwise it builds and persists that strategy, printing
-`<name>: indexed <N> chunks`. If a strategy's optional extras are missing, it
+`<name>: indexed <N> chunks` (`turbovec` and `hybrid` add
+`  embeddings: <R> reused, <E> encoded`, or `shared with turbovec` when `hybrid`
+adopts that arm). If a strategy's optional extras are missing, it
 prints `<name>: skipped (<reason>)` **instead of failing** — this is the
 "graceful degradation" mode: the whole run still exits `0` as long as the
 always-available `lexical` strategy itself built (or was already fresh).
@@ -146,7 +148,9 @@ without `--force`, if a fresh cache already exists for the chosen retriever,
 `index` skips the rebuild and prints `<retriever> index up to date -> <dir>
 (use --force to rebuild)`, returning exit code 0. Otherwise it builds the
 retriever over `load_chunk_documents(root)`, persists it, and prints
-`indexed <N> chunks -> <dir>  fingerprint=<12-char prefix>`.
+`indexed <N> chunks -> <dir>  fingerprint=<12-char prefix>`, followed by the
+same `embeddings:` note for `turbovec` and `hybrid`. Reused counts chunks;
+encoded counts unique texts, so duplicates can make the sum smaller than `<N>`.
 
 Optional extras per retriever: `lexical` needs none; `lexical+ctx` needs the
 contextualizer's own dependencies; `turbovec` and `hybrid` need the
